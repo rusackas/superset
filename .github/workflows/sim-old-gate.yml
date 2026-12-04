@@ -1,0 +1,13 @@
+name: "Sim old no-hold-label gate"
+# Run-through only: stands in for the removed no-hold-label.yml, whose
+# check-hold-label job left a failed check run on held commits.
+on:
+  pull_request:
+    types: [opened]
+permissions: {}
+jobs:
+  check-hold-label:
+    name: check-hold-label
+    runs-on: ubuntu-slim
+    steps:
+    - run: exit 1
