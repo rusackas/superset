@@ -343,3 +343,4 @@ class SemanticCacheStatus(StrEnum):
         if any(value in (cls.HIT, cls.MIXED) for value in values):
             return cls.MIXED
         return cls.MISS
+# fork CI timing test, not for merge
