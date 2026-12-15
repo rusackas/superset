@@ -786,6 +786,11 @@ DEFAULT_FEATURE_FLAGS: dict[str, bool] = {
     # Enables experimental tabs UI for Alerts and Reports
     # @lifecycle: development
     "ALERT_REPORT_TABS": False,
+    # Prototype: a built-in chat (WebLLM in the browser, or an OpenAI-compatible
+    # endpoint) that drives Superset through its MCP service. Needs
+    # ENABLE_EXTENSIONS and a same-origin /mcp route. See docs/sip/builtin-chatbot.md
+    # @lifecycle: development
+    "BUILTIN_CHATBOT": False,
     # Enables Canvas, the next generation of dashboards, and the Widget Framework
     # it places: schema-driven, extension-delivered widgets and saved widget
     # instances (SIPs: apache/superset#44989 and apache/superset#44875)

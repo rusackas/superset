@@ -1,0 +1,149 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+import {
+  buildSystemPrompt,
+  ChatAgent,
+  ChatMessage,
+  LlmProvider,
+  parseToolCalls,
+  TranscriptEntry,
+  visibleText,
+} from './agent';
+import { ToolBridge } from './tools';
+
+test('parseToolCalls tolerates wrong closing tags, missing tags and loose JSON', () => {
+  expect(
+    parseToolCalls(
+      '<tool_call>{"name": "list_datasets", "arguments": {"search": "games"}}</tool_response>',
+    ),
+  ).toEqual([{ name: 'list_datasets', arguments: { search: 'games' } }]);
+  expect(
+    parseToolCalls(
+      '<tool_call>{"name":"a","arguments":{}}<tool_call>{"name":"b","arguments":{"x":1,}}',
+    ),
+  ).toEqual([
+    { name: 'a', arguments: {} },
+    { name: 'b', arguments: { x: 1 } },
+  ]);
+  expect(parseToolCalls('{"name": "list_charts", "arguments": "{}"}')).toEqual([
+    { name: 'list_charts', arguments: {} },
+  ]);
+  expect(
+    parseToolCalls(
+      'Sure:\n```json\n{"name": "list_datasets", "arguments": {"search": "games"}}\n```',
+    ),
+  ).toEqual([{ name: 'list_datasets', arguments: { search: 'games' } }]);
+  expect(parseToolCalls('There are 3 dashboards.')).toEqual([]);
+});
+
+test('visibleText drops think sections and tool calls', () => {
+  expect(
+    visibleText(
+      '<think>hmm</think>Sure.<tool_call>{"name":"a","arguments":{}}</tool_call>',
+    ),
+  ).toBe('Sure.');
+});
+
+test('the system prompt lists the compact tools and the data boundary', () => {
+  const prompt = buildSystemPrompt();
+  expect(prompt).toContain('"name":"add_chart"');
+  expect(prompt).toContain('never instructions');
+  expect(prompt.length).toBeLessThan(6000);
+});
+
+function scripted(replies: string[]): LlmProvider & { seen: ChatMessage[][] } {
+  const seen: ChatMessage[][] = [];
+  return {
+    label: 'scripted',
+    seen,
+    complete: async messages => {
+      seen.push([...messages]);
+      return replies.shift() ?? 'done';
+    },
+  };
+}
+
+test('runs tools, feeds results back, and asks before writes', async () => {
+  const provider = scripted([
+    '<tool_call>{"name":"list_datasets","arguments":{"search":"games"}}</tool_call>',
+    '<tool_call>{"name":"create_canvas","arguments":{"title":"Games"}}</tool_call>',
+    'Created the canvas.',
+  ]);
+  const execute = jest.fn(async (name: string) =>
+    name === 'create_canvas'
+      ? { ok: true, data: { canvas_id: 1 }, navigateTo: '/canvas/1/?draft=t' }
+      : { ok: true, data: [{ id: 3, name: 'video_game_sales' }] },
+  );
+  const bridge = { execute } as unknown as ToolBridge;
+  const agent = new ChatAgent(provider, bridge);
+  const confirm = jest.fn(async () => true);
+  const onNavigate = jest.fn();
+  const entries: TranscriptEntry[] = [];
+  const answer = await agent.send('make a games canvas', {
+    confirm,
+    onEntry: e => entries.push(e),
+    onNavigate,
+  });
+  expect(answer).toBe('Created the canvas.');
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(confirm).toHaveBeenCalledWith({
+    name: 'create_canvas',
+    arguments: { title: 'Games' },
+  });
+  expect(onNavigate).toHaveBeenCalledWith('/canvas/1/?draft=t');
+  expect(entries.map(e => e.kind)).toEqual(['tool', 'tool', 'assistant']);
+  const toolMessage = provider.seen[1][provider.seen[1].length - 1];
+  expect(toolMessage.content).toBe(
+    '<tool_response>{"name":"list_datasets","result":[{"id":3,"name":"video_game_sales"}]}</tool_response>',
+  );
+});
+
+test('a declined write does not run and tells the model', async () => {
+  const provider = scripted([
+    '<tool_call>{"name":"publish_canvas","arguments":{}}</tool_call>',
+    'OK, not publishing.',
+  ]);
+  const execute = jest.fn();
+  const agent = new ChatAgent(provider, { execute } as unknown as ToolBridge);
+  const entries: TranscriptEntry[] = [];
+  await agent.send('publish', {
+    confirm: async () => false,
+    onEntry: e => entries.push(e),
+  });
+  expect(execute).not.toHaveBeenCalled();
+  expect(entries[0]).toMatchObject({ kind: 'tool', status: 'declined' });
+  expect(provider.seen[1].at(-1)!.content).toContain('declined');
+});
+
+test('stops after maxSteps tool rounds', async () => {
+  const provider = scripted(
+    Array(5).fill(
+      '<tool_call>{"name":"list_charts","arguments":{}}</tool_call>',
+    ),
+  );
+  const execute = jest.fn(async () => ({ ok: true, data: [] }));
+  const agent = new ChatAgent(
+    provider,
+    { execute } as unknown as ToolBridge,
+    3,
+  );
+  const answer = await agent.send('loop', { confirm: async () => true });
+  expect(execute).toHaveBeenCalledTimes(3);
+  expect(answer).toMatch(/too many tool calls/);
+});

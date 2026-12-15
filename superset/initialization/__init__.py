@@ -354,6 +354,11 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
             appbuilder.add_api(ExtensionsRestApi)
             appbuilder.add_api(ExtensionStorageRestApi)
 
+        if feature_flag_manager.is_feature_enabled("BUILTIN_CHATBOT"):
+            from superset.chatbot.api import ChatbotRestApi
+
+            appbuilder.add_api(ChatbotRestApi)
+
         if feature_flag_manager.is_feature_enabled("GLOBAL_TASK_FRAMEWORK"):
             from superset.tasks.api import TaskRestApi
 
