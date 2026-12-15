@@ -77,7 +77,10 @@ async function fetchConfig(): Promise<ChatbotConfig> {
   const { json } = await SupersetClient.get({
     endpoint: '/api/v1/chatbot/config/',
   });
-  return (json as { result: ChatbotConfig }).result;
+  const config = (json as { result: ChatbotConfig }).result;
+  // Prototype knob: try another in-browser model without a redeploy.
+  const model = window.localStorage?.getItem('builtinChatbot.webllmModel');
+  return model ? { ...config, webllm_model: model } : config;
 }
 
 function toAppPath(url: string): string {

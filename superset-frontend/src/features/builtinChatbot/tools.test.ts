@@ -24,6 +24,7 @@ import {
   appPath,
   fallbackTerm,
   normalizeArgs,
+  plainTitle,
   getToolSpec,
   toMetric,
   ToolBridge,
@@ -418,4 +419,120 @@ test('a bare column metric means its SUM; unknown datasets list the real ones', 
     error:
       'No dataset matches "global sales". Datasets: video_game_sales, birth_names. Pass one of these names.',
   });
+});
+
+test('update_chart changes a chart it added, catching up after hand edits', async () => {
+  let revision = 1;
+  const mcp = fakeMcp({
+    create_canvas: () => ok({ id: 9 }),
+    create_canvas_draft: () => ok({ token: 't', draft_revision: 1 }),
+    list_datasets: () =>
+      ok({ datasets: [{ id: 3, table_name: 'video_game_sales' }] }),
+    get_dataset_info: () =>
+      ok({
+        id: 3,
+        table_name: 'video_game_sales',
+        columns: [{ column_name: 'genre' }, { column_name: 'platform' }],
+        metrics: [{ metric_name: 'count' }],
+      }),
+    // A drag on the canvas moved the draft to revision 5 meanwhile.
+    get_canvas_draft: () => ok({ token: 't', draft_revision: 5 }),
+    apply_canvas_draft_ops: args => {
+      if (args.revision < revision) {
+        return ok({ error: 'Draft revision conflict' });
+      }
+      revision = args.revision + 1;
+      return ok({
+        draft_revision: revision,
+        ops: args.ops.map((op: any) => ({ op: op.op, id: op.id ?? 'n1' })),
+      });
+    },
+  });
+  const bridge = new ToolBridge(mcp);
+  await bridge.execute('create_canvas', { title: 'Games' });
+  await bridge.execute('add_chart', {
+    title: 'Sales by genre',
+    dataset: 'video_game_sales',
+    chart_type: 'bar',
+    metric: 'count',
+    group_by: 'genre',
+  });
+  revision = 5;
+  const result = await bridge.execute('update_chart', {
+    chart: 'the bar chart',
+    group_by: 'platforms',
+    new_title: 'Sales by platform',
+  });
+  expect(result).toEqual({ ok: true, data: { changed: 'Sales by platform' } });
+  const last = mcp.calls
+    .filter(c => c.name === 'apply_canvas_draft_ops')
+    .pop()!;
+  expect(last.args.revision).toBe(5);
+  expect(last.args.ops[0]).toMatchObject({
+    op: 'set_props',
+    id: 'n1',
+    props: { chartType: 'bar', dataBinding: { dimensions: ['platform'] } },
+  });
+  expect(last.args.ops[1]).toEqual({
+    op: 'rename',
+    id: 'n1',
+    name: 'Sales by platform',
+  });
+  expect(
+    (await bridge.execute('update_chart', { chart: 'pie of nothing' })).data,
+  ).toEqual({
+    error:
+      'No single widget matches "pie of nothing". On this canvas: Sales by platform.',
+  });
+});
+
+test('plainTitle replaces formula titles', () => {
+  expect(plainTitle('SUM(global_sales)', 'SUM(global_sales)', 'genre')).toEqual(
+    {
+      name: 'Global sales by genre',
+      auto: true,
+    },
+  );
+  expect(plainTitle('', 'COUNT(*)')).toEqual({ name: 'Count', auto: true });
+  expect(plainTitle('Sales by genre', 'x', 'genre')).toEqual({
+    name: 'Sales by genre',
+    auto: false,
+  });
+});
+
+test('update_chart retitles a regrouped chart', async () => {
+  const mcp = fakeMcp({
+    create_canvas: () => ok({ id: 9 }),
+    create_canvas_draft: () => ok({ token: 't', draft_revision: 1 }),
+    list_datasets: () =>
+      ok({ datasets: [{ id: 3, table_name: 'video_game_sales' }] }),
+    get_dataset_info: () =>
+      ok({
+        id: 3,
+        table_name: 'video_game_sales',
+        columns: [
+          { column_name: 'genre' },
+          { column_name: 'platform' },
+          { column_name: 'global_sales' },
+        ],
+        metrics: [],
+      }),
+    apply_canvas_draft_ops: args =>
+      ok({ draft_revision: 2, ops: args.ops.map(() => ({ id: 'n1' })) }),
+  });
+  const bridge = new ToolBridge(mcp);
+  await bridge.execute('create_canvas', { title: 'Games' });
+  await bridge.execute('add_chart', {
+    title: 'Global Sales by Genre',
+    dataset: 'video_game_sales',
+    chart_type: 'bar',
+    metric: 'SUM(global_sales)',
+    group_by: 'genre',
+  });
+  expect(
+    await bridge.execute('update_chart', {
+      chart: 'echarts: Global Sales by Genre',
+      group_by: 'platform',
+    }),
+  ).toEqual({ ok: true, data: { changed: 'Global Sales by Platform' } });
 });

@@ -58,6 +58,14 @@ test('visibleText drops invented links', () => {
       'The canvas has been published. You can review it here: [Canvas URL](https://example.com/canvas/15/). Anything else?',
     ),
   ).toBe('The canvas has been published. Anything else?');
+  expect(
+    visibleText(
+      'Added to "Game Sales" (/canvas/21/#draft=abc). Published. You can view it here: /canvas/21/',
+    ),
+  ).toBe('Added to "Game Sales". Published.');
+  expect(visibleText('Done. You can view it at the provided URL.')).toBe(
+    'Done.',
+  );
   expect(visibleText('Dashboards:\n1. Sales\n2. Games')).toBe(
     'Dashboards:\n1. Sales\n2. Games',
   );

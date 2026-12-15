@@ -116,6 +116,31 @@ export function metricLabel(metric: unknown): string {
   return String((metric as { label?: string })?.label ?? '');
 }
 
+function words(name: string): string {
+  const text = name.replace(/_/g, ' ').trim();
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * Small models title widgets with the formula ("SUM(global_sales)"). Swap
+ * such titles (or a missing one) for a plain one: "Global sales by genre".
+ */
+export function plainTitle(
+  title: unknown,
+  metric: unknown,
+  groupBy?: string,
+): { name: string; auto: boolean } {
+  const given = typeof title === 'string' ? title.trim() : '';
+  if (given && !/[()]/.test(given)) return { name: given, auto: false };
+  const label = metricLabel(metric);
+  const inner = AGGREGATE.exec(label)?.[2] ?? label;
+  const base = words(inner === '*' ? 'count' : inner);
+  return {
+    name: groupBy ? `${base} by ${groupBy.replace(/_/g, ' ')}` : base,
+    auto: true,
+  };
+}
+
 /** The dataset's own spelling of `column`, or an error listing the columns. */
 export function matchColumn(info: DatasetInfo, column: string): string {
   const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -304,6 +329,38 @@ export const TOOL_SPECS: ToolSpec[] = [
       },
     ],
     write: true,
+  },
+  {
+    name: 'update_chart',
+    description:
+      'Change a chart, KPI or table already on this canvas: its type, metric, grouping or title. Give only what changes.',
+    write: true,
+    params: [
+      {
+        name: 'chart',
+        type: 'string',
+        description: 'Title of the widget to change, as on the canvas',
+        required: true,
+      },
+      {
+        name: 'chart_type',
+        type: 'enum',
+        values: ['bar', 'line'],
+        description: 'New chart type: bar or line',
+      },
+      {
+        name: 'metric',
+        type: 'string',
+        description:
+          'New metric: a saved metric name, or SUM(col) / AVG(col) / COUNT(*)',
+      },
+      {
+        name: 'group_by',
+        type: 'string',
+        description: 'New column to group by',
+      },
+      { name: 'new_title', type: 'string', description: 'New title' },
+    ],
   },
   {
     name: 'add_table',
@@ -521,7 +578,10 @@ export class ToolBridge {
       ({ id } = pick);
     }
     const cached = this.datasets.get(id);
-    if (cached) return cached;
+    if (cached) {
+      this.lastDataset = cached.name;
+      return cached;
+    }
     const { data, error } = await this.call('get_dataset_info', {
       request: { identifier: id },
     });
@@ -537,14 +597,71 @@ export class ToolBridge {
         .map(m => m.metric_name),
     };
     this.datasets.set(info.id, info);
+    this.lastDataset = info.name;
     return info;
   }
 
   /** Widgets added to the current draft, to catch repeated calls. */
   private added = new Set<string>();
 
+  /** Widgets this chat added, by node id, so it can change them later. */
+  private widgets = new Map<
+    string,
+    { name: string; widgetType: string; props: Record<string, any> }
+  >();
+
   /** What the draft holds so far, echoed back so the model keeps its place. */
   private onCanvas: string[] = [];
+
+  private lastDataset?: string;
+
+  /** One line for the system prompt about the open draft, if any. */
+  describeCanvas(): string | undefined {
+    if (!this.draft.token) return undefined;
+    const names = [...this.widgets.values()].map(
+      w => `${w.name} (${w.props?.chartType ?? w.widgetType})`,
+    );
+    return `A canvas draft is open; add to it unless the user asks for a new canvas. On it: ${names.join(', ') || 'nothing yet'}.${
+      this.lastDataset
+        ? ` Unless the user names another dataset, use ${this.lastDataset}.`
+        : ''
+    }`;
+  }
+
+  /** Finds a widget this chat added by its title, leniently. */
+  private findWidget(
+    title: string,
+  ): [
+    string,
+    { name: string; widgetType: string; props: Record<string, any> },
+  ] {
+    const entries = [...this.widgets.entries()].filter(
+      ([, w]) => w.widgetType !== 'markdown',
+    );
+    const norm = (text: string) =>
+      text
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+    // Models copy the "echarts: Name" form from canvas_has.
+    const wanted = norm(title.replace(/^[\w.-]+:\s*/, ''));
+    const exact = entries.find(([, w]) => norm(w.name) === wanted);
+    if (exact) return exact;
+    const partial = entries.filter(
+      ([, w]) => norm(w.name).includes(wanted) || wanted.includes(norm(w.name)),
+    );
+    if (partial.length === 1) return partial[0];
+    // "the bar chart": match on the chart type.
+    const byType = entries.filter(([, w]) =>
+      wanted.split(' ').includes(String(w.props?.chartType)),
+    );
+    if (byType.length === 1) return byType[0];
+    throw new ToolArgumentError(
+      `No single widget matches "${title}". On this canvas: ${
+        entries.map(([, w]) => w.name).join(', ') || 'nothing yet'
+      }.`,
+    );
+  }
 
   private async applyOps(ops: Record<string, unknown>[]): Promise<ToolResult> {
     const { token, revision } = this.requireDraft();
@@ -558,22 +675,57 @@ export class ToolBridge {
         data: { already_on_canvas: true, canvas_has: this.onCanvas },
       };
     }
-    const { data, error } = await this.call('apply_canvas_draft_ops', {
+    let { data, error } = await this.call('apply_canvas_draft_ops', {
       token,
       revision,
       ops,
     });
     if (error) {
+      // The person may have dragged or resized widgets since our last write,
+      // which moves the draft revision on. Catch up once and retry.
+      const latest = await this.call('get_canvas_draft', { token });
+      const next = latest.data?.draft_revision ?? latest.data?.revision;
+      if (typeof next === 'number' && next !== revision) {
+        this.draft.revision = next;
+        ({ data, error } = await this.call('apply_canvas_draft_ops', {
+          token,
+          revision: next,
+          ops,
+        }));
+      }
+    }
+    if (error) {
       return { ok: false, data: { error } };
     }
+    const applied = Array.isArray(data?.ops) ? data.ops : [];
+    ops.forEach((op, index) => {
+      const id = applied[index]?.id;
+      if (op.op === 'add' && typeof id === 'string') {
+        this.widgets.set(id, {
+          name: String(op.name ?? op.widgetType),
+          widgetType: String(op.widgetType),
+          props: op.props as Record<string, any>,
+        });
+      }
+    });
     if (typeof data?.draft_revision === 'number') {
       this.draft.revision = data.draft_revision;
     }
     this.added.add(key);
-    ops.forEach(op => {
-      this.onCanvas.push(`${op.widgetType}${op.name ? `: ${op.name}` : ''}`);
-    });
-    return { ok: true, data: { added: true, canvas_has: this.onCanvas } };
+    ops
+      .filter(op => op.op === 'add')
+      .forEach(op => {
+        this.onCanvas.push(`${op.widgetType}${op.name ? `: ${op.name}` : ''}`);
+      });
+    const named = ops.filter(op => op.op === 'add' && op.name).pop();
+    return {
+      ok: true,
+      data: {
+        added: true,
+        ...(named ? { widget: String(named.name) } : {}),
+        canvas_has: this.onCanvas,
+      },
+    };
   }
 
   async execute(
@@ -690,6 +842,7 @@ export class ToolBridge {
         });
         if (draft.error) return { ok: false, data: { error: draft.error } };
         this.added.clear();
+        this.widgets.clear();
         this.onCanvas = [];
         this.draft = {
           canvasId,
@@ -719,7 +872,7 @@ export class ToolBridge {
           {
             op: 'add',
             widgetType: 'echarts',
-            name: args.title,
+            name: plainTitle(args.title, metric, groupBy).name,
             props: {
               chartType: args.chart_type,
               dataBinding: {
@@ -740,7 +893,7 @@ export class ToolBridge {
           {
             op: 'add',
             widgetType: 'metric-tile',
-            name: args.title,
+            name: plainTitle(args.title, metric).name,
             props: {
               dataBinding: {
                 datasetId: info.id,
@@ -762,7 +915,7 @@ export class ToolBridge {
           {
             op: 'add',
             widgetType: 'ag-grid-table',
-            name: args.title,
+            name: plainTitle(args.title, metric, groupBy).name,
             props: {
               dataBinding: {
                 datasetId: info.id,
@@ -800,6 +953,76 @@ export class ToolBridge {
             },
           },
         ]);
+      }
+      case 'update_chart': {
+        const [id, widget] = this.findWidget(String(args.chart));
+        const props = structuredClone(widget.props);
+        const binding = props.dataBinding;
+        if (args.chart_type) {
+          if (widget.widgetType !== 'echarts') {
+            throw new ToolArgumentError(
+              `"${widget.name}" is not a chart; only charts have a chart_type.`,
+            );
+          }
+          props.chartType = args.chart_type;
+        }
+        if ((args.metric || args.group_by) && binding) {
+          const info = await this.resolveDataset(binding.datasetId);
+          if (args.metric) {
+            binding.metrics = [checkMetric(info, args.metric)];
+            if (binding.orderBy) {
+              binding.orderBy = [
+                { field: metricLabel(binding.metrics[0]), descending: true },
+              ];
+            }
+          }
+          if (args.group_by) {
+            binding.dimensions = [matchColumn(info, args.group_by)];
+          }
+        }
+        const ops: Record<string, unknown>[] = [{ op: 'set_props', id, props }];
+        // Keep a generated title in step with what the chart now shows.
+        const before = plainTitle(
+          undefined,
+          widget.props.dataBinding?.metrics?.[0],
+          widget.props.dataBinding?.dimensions?.[0],
+        ).name;
+        const after = plainTitle(
+          undefined,
+          binding?.metrics?.[0],
+          binding?.dimensions?.[0],
+        ).name;
+        // "Sales by Genre" regrouped by platform reads "Sales by Platform".
+        const oldDim = String(widget.props.dataBinding?.dimensions?.[0] ?? '');
+        const newDim = String(binding?.dimensions?.[0] ?? '');
+        const swapped =
+          oldDim && newDim && oldDim !== newDim
+            ? widget.name.replace(
+                new RegExp(`\\b${oldDim.replace(/_/g, '[ _]')}\\b`, 'i'),
+                match =>
+                  match[0] === match[0].toUpperCase()
+                    ? words(newDim)
+                    : newDim.replace(/_/g, ' '),
+              )
+            : widget.name;
+        const newTitle =
+          args.new_title ??
+          (widget.name === before && after !== before
+            ? after
+            : swapped !== widget.name
+              ? swapped
+              : undefined);
+        if (newTitle) {
+          ops.push({ op: 'rename', id, name: newTitle });
+        }
+        const result = await this.applyOps(ops);
+        if (!result.ok) return result;
+        this.widgets.set(id, {
+          ...widget,
+          props,
+          name: newTitle ?? widget.name,
+        });
+        return { ok: true, data: { changed: newTitle ?? widget.name } };
       }
       case 'publish_canvas': {
         const { token, revision } = this.requireDraft();
