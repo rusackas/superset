@@ -101,3 +101,11 @@ def test_client_config_overlays_known_keys_only() -> None:
     assert result["openai_base_url"] == "http://localhost:8080/v1"
     assert result["mcp_url"] == "/mcp"
     assert "api_key" not in result
+
+
+def test_confirm_writes_defaults_off_and_has_a_config_key() -> None:
+    assert client_config({})["confirm_writes"] is False
+    assert (
+        client_config({"BUILTIN_CHATBOT_CONFIRM_WRITES": True})["confirm_writes"]
+        is True
+    )

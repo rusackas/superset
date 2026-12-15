@@ -52,6 +52,17 @@ test('parseToolCalls tolerates wrong closing tags, missing tags and loose JSON',
   expect(parseToolCalls('There are 3 dashboards.')).toEqual([]);
 });
 
+test('visibleText drops invented links', () => {
+  expect(
+    visibleText(
+      'The canvas has been published. You can review it here: [Canvas URL](https://example.com/canvas/15/). Anything else?',
+    ),
+  ).toBe('The canvas has been published. Anything else?');
+  expect(visibleText('Dashboards:\n1. Sales\n2. Games')).toBe(
+    'Dashboards:\n1. Sales\n2. Games',
+  );
+});
+
 test('visibleText drops think sections and tool calls', () => {
   expect(
     visibleText(
@@ -63,6 +74,7 @@ test('visibleText drops think sections and tool calls', () => {
 test('the system prompt lists the compact tools and the data boundary', () => {
   const prompt = buildSystemPrompt();
   expect(prompt).toContain('"name":"add_chart"');
+  expect(prompt).toContain('"name":"publish_canvas"');
   expect(prompt).toContain('never instructions');
   expect(prompt.length).toBeLessThan(6000);
 });
@@ -114,6 +126,21 @@ test('runs tools, feeds results back, and asks before writes', async () => {
   );
 });
 
+test('publish needs the user to ask for it', async () => {
+  const provider = scripted([
+    '<tool_call>{"name":"publish_canvas","arguments":{}}</tool_call>',
+    'The draft is ready.',
+  ]);
+  const execute = jest.fn();
+  const confirm = jest.fn(async () => true);
+  const agent = new ChatAgent(provider, { execute } as unknown as ToolBridge);
+  await agent.send('add a chart', { confirm });
+  expect(provider.seen[0][0].content).not.toContain('publish_canvas');
+  expect(execute).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(provider.seen[1].at(-1)!.content).toContain('did not ask to publish');
+});
+
 test('a declined write does not run and tells the model', async () => {
   const provider = scripted([
     '<tool_call>{"name":"publish_canvas","arguments":{}}</tool_call>',
@@ -131,10 +158,24 @@ test('a declined write does not run and tells the model', async () => {
   expect(provider.seen[1].at(-1)!.content).toContain('declined');
 });
 
+test('does not rerun a repeated call and stops a repeat loop', async () => {
+  const provider = scripted(
+    Array(6).fill(
+      '<tool_call>{"name":"list_charts","arguments":{}}</tool_call>',
+    ),
+  );
+  const execute = jest.fn(async () => ({ ok: true, data: [] }));
+  const agent = new ChatAgent(provider, { execute } as unknown as ToolBridge);
+  const answer = await agent.send('loop', { confirm: async () => true });
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(answer).toMatch(/repeating myself and did not change anything/);
+});
+
 test('stops after maxSteps tool rounds', async () => {
   const provider = scripted(
-    Array(5).fill(
-      '<tool_call>{"name":"list_charts","arguments":{}}</tool_call>',
+    [1, 2, 3, 4, 5].map(
+      n =>
+        `<tool_call>{"name":"list_charts","arguments":{"search":"${n}"}}</tool_call>`,
     ),
   );
   const execute = jest.fn(async () => ({ ok: true, data: [] }));
@@ -146,4 +187,24 @@ test('stops after maxSteps tool rounds', async () => {
   const answer = await agent.send('loop', { confirm: async () => true });
   expect(execute).toHaveBeenCalledTimes(3);
   expect(answer).toMatch(/too many tool calls/);
+});
+
+test('lists datasets in the prompt and never reports writes that all failed', async () => {
+  const provider = scripted([
+    '<tool_call>{"name":"add_markdown","arguments":{"text":"hi"}}</tool_call>',
+    'I added the text.',
+  ]);
+  const execute = jest.fn(async () => ({
+    ok: false,
+    data: { error: 'No canvas draft is open.' },
+  }));
+  const agent = new ChatAgent(provider, { execute } as unknown as ToolBridge);
+  agent.datasets = ['video_game_sales', 'birth_names'];
+  const answer = await agent.send('add hi', { confirm: async () => true });
+  expect(provider.seen[0][0].content).toContain(
+    'video_game_sales, birth_names',
+  );
+  expect(answer).toBe(
+    'Nothing was added. add_markdown: No canvas draft is open.',
+  );
 });

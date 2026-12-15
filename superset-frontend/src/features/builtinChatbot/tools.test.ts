@@ -18,6 +18,9 @@
  */
 import type { McpCallResult } from './mcpClient';
 import {
+  affixes,
+  checkMetric,
+  matchColumn,
   appPath,
   fallbackTerm,
   normalizeArgs,
@@ -279,4 +282,140 @@ test('appPath keeps only the path of absolute URLs', () => {
   expect(appPath('https://h.example')).toBe('/');
   expect(appPath('/canvas/2/')).toBe('/canvas/2/');
   expect(appPath(undefined)).toBeUndefined();
+});
+
+test('KPI, table and time filter tools build the widget ops', async () => {
+  const applied: any[] = [];
+  const mcp = fakeMcp({
+    create_canvas: () => ok({ id: 1 }),
+    create_canvas_draft: () => ok({ token: 't', draft_revision: 1 }),
+    get_dataset_info: () =>
+      ok({
+        id: 3,
+        table_name: 'video_game_sales',
+        columns: [
+          { column_name: 'year', is_dttm: true },
+          { column_name: 'publisher' },
+          { column_name: 'global_sales' },
+        ],
+        metrics: [{ metric_name: 'count' }],
+      }),
+    apply_canvas_draft_ops: args => {
+      applied.push(args.ops[0]);
+      return ok({ draft_revision: args.revision + 1 });
+    },
+  });
+  const bridge = new ToolBridge(mcp);
+  await bridge.execute('create_canvas', { title: 'x' });
+  await bridge.execute('add_kpi', {
+    title: 'Sales',
+    dataset: 3,
+    metric: 'SUM(global_sales)',
+    suffix: 'M',
+  });
+  await bridge.execute('add_table', {
+    title: 'Top publishers',
+    dataset: 3,
+    group_by: 'Publisher',
+    metric: 'count',
+    limit: 5,
+  });
+  const notDate = await bridge.execute('add_time_filter', {
+    dataset: 3,
+    column: 'publisher',
+  });
+  expect(notDate).toEqual({
+    ok: false,
+    data: { error: 'publisher is not a date column. Date columns: year' },
+  });
+  await bridge.execute('add_time_filter', { dataset: 3, column: 'year' });
+  expect(
+    (
+      await bridge.execute('add_kpi', {
+        title: 'Again',
+        dataset: 3,
+        metric: 'SUM(global_sales)',
+        suffix: 'M',
+      })
+    ).data,
+  ).toEqual({
+    already_on_canvas: true,
+    canvas_has: [
+      'metric-tile: Sales',
+      'ag-grid-table: Top publishers',
+      'filter.time_range: Time range',
+    ],
+  });
+  expect(applied.map(op => op.widgetType)).toEqual([
+    'metric-tile',
+    'ag-grid-table',
+    'filter.time_range',
+  ]);
+  expect(applied[0].props).toMatchObject({
+    dataBinding: { datasetId: 3, rowLimit: 1 },
+    suffix: 'M',
+  });
+  expect(applied[1].props.dataBinding).toEqual({
+    datasetId: 3,
+    metrics: ['count'],
+    dimensions: ['publisher'],
+    orderBy: [{ field: 'count', descending: true }],
+    rowLimit: 5,
+  });
+  expect(applied[2].props).toEqual({
+    datasetId: 3,
+    column: 'year',
+    defaultTimeRange: '',
+  });
+  expect(affixes('M')).toEqual({ prefix: '', suffix: 'M' });
+  expect(affixes(undefined, '$')).toEqual({ prefix: '$', suffix: '' });
+  expect(affixes('$', 'M')).toEqual({ prefix: '$', suffix: 'M' });
+});
+
+test('matchColumn accepts one unambiguous near match', () => {
+  const info = {
+    id: 1,
+    name: 'video_game_sales',
+    columns: ['platform', 'publisher', 'year', 'global_sales', 'na_sales'].map(
+      name => ({ name, temporal: name === 'year' }),
+    ),
+    metrics: [],
+  };
+  expect(matchColumn(info, 'Platforms')).toBe('platform');
+  expect(matchColumn(info, 'publisher_name')).toBe('publisher');
+  expect(matchColumn(info, 'Global Sales')).toBe('global_sales');
+  expect(() => matchColumn(info, 'sales')).toThrow('has no column "sales"');
+});
+
+test('a bare column metric means its SUM; unknown datasets list the real ones', async () => {
+  const info = {
+    id: 1,
+    name: 'video_game_sales',
+    columns: [{ name: 'global_sales', temporal: false }],
+    metrics: ['count'],
+  };
+  expect(checkMetric(info, 'global_sales')).toEqual({
+    expressionType: 'SQL',
+    sqlExpression: 'SUM(global_sales)',
+    label: 'SUM(global_sales)',
+  });
+  expect(() => checkMetric(info, 'revenue')).toThrow('no saved metric');
+  const mcp = fakeMcp({
+    list_datasets: args =>
+      ok({
+        datasets: args.request.search
+          ? []
+          : [
+              { id: 1, table_name: 'video_game_sales' },
+              { id: 2, table_name: 'birth_names' },
+            ],
+      }),
+  });
+  const bridge = new ToolBridge(mcp);
+  expect(
+    (await bridge.execute('get_dataset', { dataset: 'global sales' })).data,
+  ).toEqual({
+    error:
+      'No dataset matches "global sales". Datasets: video_game_sales, birth_names. Pass one of these names.',
+  });
 });

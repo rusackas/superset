@@ -91,16 +91,51 @@ export interface DatasetInfo {
   metrics: string[];
 }
 
+/**
+ * Small models mix up prefix and suffix ("M" as a prefix). Currency symbols
+ * go before the number; letters and "%" go after it.
+ */
+export function affixes(
+  prefix?: string,
+  suffix?: string,
+): { prefix: string; suffix: string } {
+  const before = (prefix ?? '').trim();
+  const after = (suffix ?? '').trim();
+  if (before && !after && /^[A-Za-z%]+$/.test(before)) {
+    return { prefix: '', suffix: before };
+  }
+  if (after && !before && /^[$€£¥]$/.test(after)) {
+    return { prefix: after, suffix: '' };
+  }
+  return { prefix: before, suffix: after };
+}
+
+/** The label a query result column gets for a metric binding. */
+export function metricLabel(metric: unknown): string {
+  if (typeof metric === 'string') return metric;
+  return String((metric as { label?: string })?.label ?? '');
+}
+
 /** The dataset's own spelling of `column`, or an error listing the columns. */
 export function matchColumn(info: DatasetInfo, column: string): string {
-  const wanted = column.trim().toLowerCase();
-  const match = info.columns.find(c => c.name.toLowerCase() === wanted);
-  if (!match) {
-    throw new ToolArgumentError(
-      `${info.name} has no column "${column}". Columns: ${info.columns.map(c => c.name).join(', ')}`,
+  const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const singular = (value: string) => value.replace(/(es|s)$/, '');
+  const wanted = norm(column);
+  const exact = info.columns.find(c => norm(c.name) === wanted);
+  if (exact) return exact.name;
+  // Small models write "platforms", "Release Year" or "publisher_name":
+  // accept one unambiguous near match.
+  const near = info.columns.filter(c => {
+    const name = norm(c.name);
+    return (
+      singular(name) === singular(wanted) ||
+      (wanted.length >= 4 && (name.includes(wanted) || wanted.includes(name)))
     );
-  }
-  return match.name;
+  });
+  if (near.length === 1) return near[0].name;
+  throw new ToolArgumentError(
+    `${info.name} has no column "${column}". Columns: ${info.columns.map(c => c.name).join(', ')}`,
+  );
 }
 
 /** Checks a metric against the dataset and returns the binding form. */
@@ -117,12 +152,15 @@ export function checkMetric(info: DatasetInfo, metric: string): unknown {
   const saved = info.metrics.find(
     m => m.toLowerCase() === metric.trim().toLowerCase(),
   );
-  if (!saved) {
+  if (saved) return saved;
+  // A bare column name ("global_sales") almost always means its total.
+  try {
+    return toMetric(`SUM(${matchColumn(info, metric)})`);
+  } catch {
     throw new ToolArgumentError(
       `${info.name} has no saved metric "${metric}". Saved metrics: ${info.metrics.join(', ')}; or use SUM(column).`,
     );
   }
-  return saved;
 }
 
 export const TOOL_SPECS: ToolSpec[] = [
@@ -232,6 +270,94 @@ export const TOOL_SPECS: ToolSpec[] = [
         type: 'enum',
         values: ['P1D', 'P1W', 'P1M', 'P3M', 'P1Y'],
         description: 'Only when group_by is a date column',
+      },
+    ],
+    write: true,
+  },
+  {
+    name: 'add_kpi',
+    description:
+      'Add a big-number tile showing one metric to the current canvas draft.',
+    params: [
+      {
+        name: 'title',
+        type: 'string',
+        description: 'Tile title',
+        required: true,
+      },
+      {
+        name: 'dataset',
+        type: 'string',
+        description: 'Dataset name or id',
+        required: true,
+      },
+      {
+        name: 'metric',
+        type: 'string',
+        description: 'A saved metric name, or SUM(col) / AVG(col) / COUNT(*)',
+        required: true,
+      },
+      {
+        name: 'suffix',
+        type: 'string',
+        description: 'Text after the number, e.g. M',
+      },
+    ],
+    write: true,
+  },
+  {
+    name: 'add_table',
+    description:
+      'Add a table of the top rows: a metric per value of one column, largest first.',
+    params: [
+      {
+        name: 'title',
+        type: 'string',
+        description: 'Table title',
+        required: true,
+      },
+      {
+        name: 'dataset',
+        type: 'string',
+        description: 'Dataset name or id',
+        required: true,
+      },
+      {
+        name: 'group_by',
+        type: 'string',
+        description: 'Column for the rows',
+        required: true,
+      },
+      {
+        name: 'metric',
+        type: 'string',
+        description: 'A saved metric name, or SUM(col) / AVG(col) / COUNT(*)',
+        required: true,
+      },
+      {
+        name: 'limit',
+        type: 'integer',
+        description: 'How many rows (default 10)',
+      },
+    ],
+    write: true,
+  },
+  {
+    name: 'add_time_filter',
+    description:
+      'Add a time range filter on a date column; it filters the charts on the canvas.',
+    params: [
+      {
+        name: 'dataset',
+        type: 'string',
+        description: 'Dataset name or id',
+        required: true,
+      },
+      {
+        name: 'column',
+        type: 'string',
+        description: 'A date column',
+        required: true,
       },
     ],
     write: true,
@@ -356,6 +482,18 @@ export class ToolBridge {
 
   private datasets = new Map<number, DatasetInfo>();
 
+  /** Every dataset name the user can see (first 50). */
+  async listDatasetNames(): Promise<string[]> {
+    const { data } = await this.call('list_datasets', {
+      request: { page_size: 50, select_columns: ['id', 'table_name'] },
+    });
+    return asList(data, 'datasets').map(d => String(d.table_name));
+  }
+
+  private async datasetNames(): Promise<string> {
+    return (await this.listDatasetNames()).join(', ');
+  }
+
   /**
    * Resolves a dataset by id or by name, so the model doesn't have to chain
    * list_datasets -> id -> get_dataset (the step small models get wrong).
@@ -377,7 +515,7 @@ export class ToolBridge {
         throw new ToolArgumentError(
           candidates.length
             ? `Several datasets match "${name}": ${candidates.map(c => c.name).join(', ')}`
-            : `No dataset matches "${name}". Use list_datasets.`,
+            : `No dataset matches "${name}". Datasets: ${await this.datasetNames()}. Pass one of these names.`,
         );
       }
       ({ id } = pick);
@@ -402,8 +540,24 @@ export class ToolBridge {
     return info;
   }
 
+  /** Widgets added to the current draft, to catch repeated calls. */
+  private added = new Set<string>();
+
+  /** What the draft holds so far, echoed back so the model keeps its place. */
+  private onCanvas: string[] = [];
+
   private async applyOps(ops: Record<string, unknown>[]): Promise<ToolResult> {
     const { token, revision } = this.requireDraft();
+    const key = JSON.stringify(
+      ops.map(({ widgetType, props }) => [widgetType, props]),
+    );
+    if (this.added.has(key)) {
+      // Not an error: small models retry errors in a loop. Say it's done.
+      return {
+        ok: true,
+        data: { already_on_canvas: true, canvas_has: this.onCanvas },
+      };
+    }
     const { data, error } = await this.call('apply_canvas_draft_ops', {
       token,
       revision,
@@ -415,7 +569,11 @@ export class ToolBridge {
     if (typeof data?.draft_revision === 'number') {
       this.draft.revision = data.draft_revision;
     }
-    return { ok: true, data: { added: true, draft_url: this.draft.url } };
+    this.added.add(key);
+    ops.forEach(op => {
+      this.onCanvas.push(`${op.widgetType}${op.name ? `: ${op.name}` : ''}`);
+    });
+    return { ok: true, data: { added: true, canvas_has: this.onCanvas } };
   }
 
   async execute(
@@ -531,6 +689,8 @@ export class ToolBridge {
           canvas_id: canvasId,
         });
         if (draft.error) return { ok: false, data: { error: draft.error } };
+        this.added.clear();
+        this.onCanvas = [];
         this.draft = {
           canvasId,
           token: draft.data?.token,
@@ -569,6 +729,74 @@ export class ToolBridge {
                 ...(args.time_grain ? { timeGrain: args.time_grain } : {}),
                 rowLimit: 100,
               },
+            },
+          },
+        ]);
+      }
+      case 'add_kpi': {
+        const info = await this.resolveDataset(args.dataset);
+        const metric = checkMetric(info, args.metric);
+        return this.applyOps([
+          {
+            op: 'add',
+            widgetType: 'metric-tile',
+            name: args.title,
+            props: {
+              dataBinding: {
+                datasetId: info.id,
+                metrics: [metric],
+                rowLimit: 1,
+              },
+              decimals: 0,
+              ...affixes(args.prefix, args.suffix),
+              label: '',
+            },
+          },
+        ]);
+      }
+      case 'add_table': {
+        const info = await this.resolveDataset(args.dataset);
+        const groupBy = matchColumn(info, args.group_by);
+        const metric = checkMetric(info, args.metric);
+        return this.applyOps([
+          {
+            op: 'add',
+            widgetType: 'ag-grid-table',
+            name: args.title,
+            props: {
+              dataBinding: {
+                datasetId: info.id,
+                metrics: [metric],
+                dimensions: [groupBy],
+                orderBy: [{ field: metricLabel(metric), descending: true }],
+                rowLimit: Math.min(Math.max(args.limit ?? 10, 1), 100),
+              },
+            },
+          },
+        ]);
+      }
+      case 'add_time_filter': {
+        const info = await this.resolveDataset(args.dataset);
+        const column = matchColumn(info, args.column);
+        if (!info.columns.find(c => c.name === column)?.temporal) {
+          throw new ToolArgumentError(
+            `${column} is not a date column. Date columns: ${info.columns
+              .filter(c => c.temporal)
+              .map(c => c.name)
+              .join(', ')}`,
+          );
+        }
+        return this.applyOps([
+          {
+            op: 'add',
+            widgetType: 'filter.time_range',
+            name: 'Time range',
+            props: {
+              datasetId: info.id,
+              column,
+              // No default range: small models invent one ("Last year")
+              // that empties every chart. The person picks it on the canvas.
+              defaultTimeRange: '',
             },
           },
         ]);

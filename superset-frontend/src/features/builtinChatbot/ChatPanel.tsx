@@ -33,6 +33,11 @@ const describeArgs = (args: Record<string, unknown>) =>
     .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
     .join(', ');
 
+const errorText = (result: unknown): string | undefined => {
+  const error = (result as { error?: unknown } | undefined)?.error;
+  return typeof error === 'string' ? error : undefined;
+};
+
 const Entry = ({ entry }: { entry: TranscriptEntry }) => {
   const theme = useTheme();
   if (entry.kind === 'tool') {
@@ -72,6 +77,22 @@ const Entry = ({ entry }: { entry: TranscriptEntry }) => {
         <summary>
           {icon} {entry.name}({describeArgs(entry.args)})
         </summary>
+        {entry.status !== 'done' && errorText(entry.result) && (
+          <div
+            data-test="builtin-chat-tool-error"
+            css={css`
+              color: ${
+                entry.status === 'error'
+                  ? theme.colorError
+                  : theme.colorTextSecondary
+              };
+              font-family: ${theme.fontFamily};
+              white-space: normal;
+            `}
+          >
+            {errorText(entry.result)}
+          </div>
+        )}
         <pre>{JSON.stringify(entry.result ?? null, null, 2)}</pre>
       </details>
     );

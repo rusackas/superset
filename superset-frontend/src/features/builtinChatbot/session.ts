@@ -46,6 +46,8 @@ export interface ChatbotConfig {
   openai_base_url?: string;
   openai_model?: string;
   mcp_url: string;
+  /** Ask before each write tool runs (default off: writes land in a draft). */
+  confirm_writes?: boolean;
 }
 
 export type SessionStatus =
@@ -100,6 +102,8 @@ export class ChatSession {
 
   private provider: LlmProvider | undefined;
 
+  private confirmWrites = false;
+
   private resolveConfirm: ((ok: boolean) => void) | undefined;
 
   subscribe = (listener: Listener) => {
@@ -123,6 +127,7 @@ export class ChatSession {
   private async ensureAgent(): Promise<ChatAgent> {
     if (this.agent) return this.agent;
     const config = await fetchConfig();
+    this.confirmWrites = !!config.confirm_writes;
     const mcp = new McpClient({
       url: config.mcp_url,
       getToken: () => fetchToken(),
@@ -153,6 +158,11 @@ export class ChatSession {
       this.provider = webllm;
     }
     this.agent = new ChatAgent(this.provider, bridge);
+    try {
+      this.agent.datasets = await bridge.listDatasetNames();
+    } catch {
+      // The list is a hint; the tools still resolve names on their own.
+    }
     this.update({ providerLabel: this.provider.label, configured: true });
     return this.agent;
   }
@@ -164,11 +174,15 @@ export class ChatSession {
       const agent = await this.ensureAgent();
       this.update({ status: { state: 'thinking' } });
       await agent.send(text, {
+        // Writes run as the user and land in an unsaved draft, so asking
+        // before each one is opt-in (BUILTIN_CHATBOT_CONFIRM_WRITES).
         confirm: call =>
-          new Promise<boolean>(resolve => {
-            this.resolveConfirm = resolve;
-            this.update({ pending: call });
-          }),
+          this.confirmWrites
+            ? new Promise<boolean>(resolve => {
+                this.resolveConfirm = resolve;
+                this.update({ pending: call });
+              })
+            : Promise.resolve(true),
         onEntry: entry => this.push(entry),
         onNavigate: url => navigation.navigateTo(toAppPath(url)),
       });

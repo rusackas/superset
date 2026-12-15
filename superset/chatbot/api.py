@@ -51,6 +51,9 @@ DEFAULT_CLIENT_CONFIG: dict[str, Any] = {
     "openai_model": None,
     # Same-origin route the deployment forwards to the MCP service.
     "mcp_url": "/mcp",
+    # Ask the person before each write tool runs. Off by default: writes run
+    # as that person and land in an unsaved canvas draft.
+    "confirm_writes": False,
 }
 
 
@@ -58,10 +61,13 @@ def client_config(config: dict[str, Any]) -> dict[str, Any]:
     """The chat's client settings: defaults overlaid with
     ``BUILTIN_CHATBOT_CONFIG``. Never includes secrets."""
     overrides = config.get("BUILTIN_CHATBOT_CONFIG") or {}
-    return {
+    result = {
         key: overrides.get(key, default)
         for key, default in DEFAULT_CLIENT_CONFIG.items()
     }
+    if "BUILTIN_CHATBOT_CONFIRM_WRITES" in config:
+        result["confirm_writes"] = bool(config["BUILTIN_CHATBOT_CONFIRM_WRITES"])
+    return result
 
 
 MAX_TTL_SECONDS = 15 * 60
@@ -81,11 +87,9 @@ def build_mcp_token(username: str, config: dict[str, Any], now: int) -> dict[str
         raise ChatbotTokenError("MCP_JWT_AUDIENCE is not configured")
     ttl = int(config.get("BUILTIN_CHATBOT_MCP_TOKEN_TTL", DEFAULT_TTL_SECONDS))
     ttl = max(60, min(ttl, MAX_TTL_SECONDS))
-    private_key = config.get("BUILTIN_CHATBOT_MCP_JWT_PRIVATE_KEY")
-    secret = config.get("MCP_JWT_SECRET")
-    if private_key:
+    if private_key := config.get("BUILTIN_CHATBOT_MCP_JWT_PRIVATE_KEY"):
         key, algorithm = private_key, "RS256"
-    elif secret:
+    elif secret := config.get("MCP_JWT_SECRET"):
         key, algorithm = secret, "HS256"
     else:
         raise ChatbotTokenError("no MCP signing key is configured")
