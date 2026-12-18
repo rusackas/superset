@@ -7,10 +7,11 @@ permissions:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    # no runner has this label, so the job stays queued (stands in for the queue)
+    runs-on: [self-hosted, skiptest-no-such-runner]
     timeout-minutes: 15
     steps:
-      - run: sleep 480
+      - run: sleep 1
   toy-required:
     needs: [changes]
     if: always() && github.event_name != 'push' && !github.event.pull_request.draft
