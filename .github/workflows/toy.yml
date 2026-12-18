@@ -10,8 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - run: sleep 480
+      - run: sleep 240
   toy-required:
+    name: ${{ github.event.pull_request.draft && 'toy-required (draft, skipped)' || 'toy-required' }}
     needs: [changes]
     if: always() && github.event_name != 'push' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
